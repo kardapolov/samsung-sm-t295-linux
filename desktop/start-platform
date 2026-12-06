@@ -44,7 +44,14 @@ if ! test -s /tmp/t295-fw.pid || ! kill -0 "$(cat /tmp/t295-fw.pid)" 2>/dev/null
     "$d/launch/serve-firmware" </dev/null >/tmp/t295-fw.log 2>&1 &
     echo "$!" > /tmp/t295-fw.pid
 fi
+"$bb" ip link set dev lo up
 chroot "$r" sh -ec 'mkdir -p /run/sshd; /usr/sbin/sshd -t; test -s /run/sshd.pid || /usr/sbin/sshd'
+if [ -x "$r/opt/sm-t295/video-devices" ]; then
+    chroot "$r" /opt/sm-t295/video-devices || printf '%s\n' 'Could not prepare Venus video devices' >&2
+fi
+if [ -f "$r/etc/sm-t295/xrdp-enabled" ] && [ -x "$r/etc/init.d/xrdp" ]; then
+    chroot "$r" /etc/init.d/xrdp start </dev/null >"$r/run/sm-t295-xrdp-start.log" 2>&1 &
+fi
 (
     if ! test -d /sys/class/net/wlan0; then
         for node in wcnss_ctrl wcnss_wlan; do

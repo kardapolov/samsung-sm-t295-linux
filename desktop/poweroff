@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+store=/tmp/t295-data
+base=$store/sm-t295-ubuntu
+root=$base/root
+usb=/sys/class/power_supply/usb/present
+busybox=/usr/local/bin/busybox
+runtime=/run/sm-t295
+
+test "$(id -u)" = 0
+test "$(cat "$base/.installation")" = sm-t295-ubuntu-v1
+test -r "$usb"
+test -x "$busybox"
+mountpoint -q "$store"
+
+if [ "${1:-}" = --check ]; then
+    printf 'usb_present=%s\n' "$(cat "$usb")"
+    exit 0
+fi
+test "$#" = 0
+if [ "$(cat "$usb")" != 0 ]; then
+    exit 2
+fi
+
+umask 077
+mkdir -p "$runtime"
+exec 9>"$runtime/poweroff.lock"
+flock -n 9 || exit 3
+(
+    sleep 1
+    test "$(cat "$usb")" = 0
+    touch "$base/.last-clock"
+    for pid in $(pgrep -f '^/bin/sh (/usr/local/bin/boot-desktop|/tmp/t295-data/sm-t295-ubuntu/launch/serve-firmware)$' || :); do
+        kill "$pid" 2>/dev/null || :
+    done
+    for proc in /proc/[0-9]*; do
+        if [ "$(readlink "$proc/root" 2>/dev/null || :)" = "$root" ]; then
+            kill "${proc##*/}" 2>/dev/null || :
+        fi
+    done
+    for attempt in $(seq 1 12); do
+        sync
+        if mount -o remount,ro "$store"; then
+            # USB can be reconnected during shutdown. Wait for battery operation.
+            while [ "$(cat "$usb")" = 1 ]; do sleep 1; done
+            exec "$busybox" poweroff -f
+        fi
+        sleep 1
+    done
+    echo 'Could not remount userdata read-only'
+) </dev/null >"$runtime/poweroff.log" 2>&1 &

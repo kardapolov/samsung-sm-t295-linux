@@ -2,10 +2,12 @@
 import asyncio
 from contextlib import ExitStack
 import fcntl
+import json
 import os
 from pathlib import Path
 import sys
 import threading
+import time
 import tty
 
 from bumble.core import AdvertisingData
@@ -136,8 +138,8 @@ class Radio:
             self.loop.close()
 
 
-async def link_until_stopped(dev, address, kind, status, stop):
-    link = asyncio.create_task(connected_session(dev, address, kind, status))
+async def link_until_stopped(dev, address, kind, status, stop, automatic=False):
+    link = asyncio.create_task(connected_session(dev, address, kind, status, automatic))
     try:
         while not link.done() and not stop.is_set():
             await asyncio.sleep(.1)
@@ -149,11 +151,32 @@ async def link_until_stopped(dev, address, kind, status, stop):
         await asyncio.gather(link, return_exceptions=True)
 
 
+async def find_bonded(dev, eligible, found):
+    def advertisement(adv):
+        if not adv.is_connectable:
+            return
+        address = adv.address
+        if address.is_resolvable and dev.address_resolver:
+            address = dev.address_resolver.resolve(address) or address
+        name = str(address)
+        if name in eligible:
+            found.add(name)
+
+    dev.on(dev.EVENT_ADVERTISEMENT, advertisement)
+    try:
+        await dev.start_scanning(legacy=True, scan_interval=50, scan_window=40)
+        try:
+            await asyncio.sleep(2.4)
+        finally:
+            await dev.stop_scanning(legacy=True)
+    finally:
+        dev.remove_listener(dev.EVENT_ADVERTISEMENT, advertisement)
+
 
 def desktop():
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import GLib, Gtk
+    from gi.repository import Gio, GLib, Gtk
 
     prefs = Path.home() / ".config/k800/language"
     lang = prefs.read_text().strip() if prefs.exists() else "en"
@@ -161,13 +184,17 @@ def desktop():
     def t(en, ru, zh):
         return {"ru": ru, "zh_CN": zh}.get(lang, en)
 
-    app = Gtk.Application(application_id="org.smt295.BluetoothDiscovery")
+    app = Gtk.Application(application_id="org.smt295.BluetoothDiscovery",
+                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    saved_path = Path.home() / ".local/share/sm-t295/bluetooth/input-devices.json"
 
     radio = Radio()
 
-    def activate(app):
+    def activate(app, show=True):
         if windows := app.get_windows():
-            windows[0].present()
+            if show:
+                windows[0].show_all()
+                windows[0].present()
             return
         win = Gtk.ApplicationWindow(application=app, title="Bluetooth")
         win.set_default_size(540, 510)
@@ -198,8 +225,21 @@ def desktop():
         rows = {}
         links = {}
         scanning = False
-        closed = False
+        probing = False
         pending = None
+        retry_at = {}
+        retry_delay = {}
+        try:
+            data = json.loads(saved_path.read_text())
+            remembered = {key: value for key, value in data.items() if isinstance(value, str)}
+        except (OSError, ValueError, AttributeError):
+            remembered = {}
+
+        def persist():
+            saved_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temporary = saved_path.with_suffix(".new")
+            temporary.write_text(json.dumps(remembered, ensure_ascii=False) + "\n")
+            temporary.replace(saved_path)
 
         def peer_key():
             model, row = selected.get_selected()
@@ -209,7 +249,7 @@ def desktop():
         def controls():
             key = peer_key()
             state = links[key]["state"] if key in links else None
-            busy = any(link["state"] != "connected" for link in links.values())
+            busy = probing or any(link["state"] != "connected" for link in links.values())
             connect.set_label(t("Disconnect", "Отключить", "断开") if state else
                               t("Connect", "Подключить", "连接"))
             connect.set_sensitive(bool(key and (state in ("connected", "connecting") or
@@ -224,12 +264,11 @@ def desktop():
                     error = ""
                 except Exception as exc:
                     error = str(exc) or type(exc).__name__
-                if not closed:
-                    GLib.idle_add(done, error)
+                GLib.idle_add(done, error)
             radio.submit(operation, *args).add_done_callback(completed)
 
         def link_status(key, code, detail):
-            if closed or key not in links or links[key]["state"] == "disconnecting":
+            if key not in links or links[key]["state"] == "disconnecting":
                 return
             messages = {
                 "pairing": t("Pairing…", "Сопряжение…", "正在配对…"),
@@ -241,29 +280,75 @@ def desktop():
             if code in ("keyboard", "mouse", "connected"):
                 links[key]["state"] = "connected"
                 store.set_value(rows[key], 4, t("Connected", "Подключено", "已连接"))
-            status.set_text(messages[code] + " · " + (detail or links[key]["name"]))
+                print(f"{links[key]['name']}: {code} connected", flush=True)
+                if code in ("keyboard", "mouse") and not links[key]["automatic"]:
+                    links[key]["identity"] = detail or key[0]
+                    remembered[links[key]["identity"]] = links[key]["name"]
+                    persist()
+                retry_delay.pop(links[key]["identity"], None)
+            status.set_text(messages[code] + " · " + (detail if code == "passkey" else links[key]["name"]))
             controls()
 
-        def begin_link(key):
+        def begin_link(key, automatic=False):
             row = rows[key]
             name = store[row][0]
             if name == "—":
                 name = key[0]
             stop = threading.Event()
-            links[key] = dict(state="connecting", stop=stop, name=name)
+            links[key] = dict(state="connecting", stop=stop, name=name, identity=key[0], automatic=automatic)
             store.set_value(row, 4, t("Connecting…", "Подключение…", "正在连接…"))
             controls()
             status.set_text(t("Connecting", "Подключение", "正在连接") + " · " + name)
             def finished(error):
-                if closed:
-                    return
-                links.pop(key, None)
+                identity = links.pop(key)["identity"]
                 store.set_value(rows[key], 4, "")
-                message = (t("Connection failed", "Ошибка подключения", "连接失败") + " · " + error
-                           if error else t("Disconnected", "Отключено", "已断开"))
+                if identity in remembered:
+                    delay = retry_delay.get(identity, 3)
+                    retry_at[identity] = time.monotonic() + delay
+                    retry_delay[identity] = min(45, delay * 2)
+                    print(f"Reconnect pending for {name}: {error or 'link closed'}", flush=True)
+                if automatic:
+                    message = t("Waiting for device", "Ожидание устройства", "等待设备")
+                elif error:
+                    message = t("Connection failed", "Ошибка подключения", "连接失败") + " · " + error
+                else:
+                    message = t("Disconnected", "Отключено", "已断开")
                 status.set_text(message + " · " + name)
                 controls()
-            submit(link_until_stopped, (*key, lambda *args: GLib.idle_add(link_status, key, *args), stop), finished)
+            submit(link_until_stopped, (*key, lambda *args: GLib.idle_add(link_status, key, *args), stop, automatic), finished)
+
+        def reconnect():
+            nonlocal probing
+            if probing or scanning or pending or any(link["state"] != "connected" for link in links.values()):
+                return True
+            now = time.monotonic()
+            active = {link["identity"] for link in links.values()}
+            eligible = [address for address in remembered
+                        if address not in active and now >= retry_at.get(address, 0)]
+            if not eligible:
+                return True
+            probing = True
+            controls()
+            found = set()
+
+            def after_probe(error):
+                nonlocal probing
+                probing = False
+                if error:
+                    print(f"Reconnect scan: {error}", flush=True)
+                now = time.monotonic()
+                for address in eligible:
+                    if address not in found:
+                        retry_at[address] = now + 5
+                address = next((address for address in eligible if address in found), None)
+                if address in remembered:
+                    result(address, remembered[address], "BLE")
+                    begin_link((address, "BLE"), automatic=True)
+                else:
+                    controls()
+
+            submit(find_bonded, (eligible, found), after_probe)
+            return True
 
         def clicked(*_):
             nonlocal pending
@@ -271,6 +356,10 @@ def desktop():
             if not key:
                 return
             if key in links:
+                identity = links[key]["identity"]
+                if identity in remembered:
+                    remembered.pop(identity)
+                    persist()
                 links[key]["state"] = "disconnecting"
                 links[key]["stop"].set()
                 store.set_value(rows[key], 4, t("Disconnecting…", "Отключение…", "正在断开…"))
@@ -283,8 +372,6 @@ def desktop():
                 begin_link(key)
 
         def result(address, name, kind):
-            if closed:
-                return
             key = address, kind
             if key not in rows:
                 rows[key] = store.append(("", address, kind, "", ""))
@@ -294,8 +381,6 @@ def desktop():
 
         def scan_finished(error):
             nonlocal scanning, pending
-            if closed:
-                return
             scanning = False
             if pending:
                 key, pending = pending, None
@@ -310,7 +395,7 @@ def desktop():
             scanning = True
             scan_stop.clear()
             for key in list(rows):
-                if key not in links:
+                if key not in links and not (key[1] == "BLE" and key[0] in remembered):
                     store.remove(rows.pop(key))
             controls()
             status.set_text(t("Starting Bluetooth…", "Включение Bluetooth…", "正在启动蓝牙…"))
@@ -319,25 +404,37 @@ def desktop():
                              scan_stop), scan_finished)
 
         def close_window(*_):
-            nonlocal closed
-            if links:
-                win.hide()
-                return True
-            closed = True
             scan_stop.set()
-            return False
+            win.hide()
+            return True
 
         win.connect("delete-event", close_window)
+        win.connect("map", lambda *_: start() if not rows and not scanning else None)
         selected.connect("changed", lambda *_: controls())
         connect.connect("clicked", clicked)
         close.connect("clicked", lambda *_: win.close())
         scan.connect("clicked", start)
-        win.show_all()
-        start()
+        for address, name in remembered.items():
+            result(address, name, "BLE")
+        controls()
+        GLib.timeout_add(800, reconnect)
+        if show:
+            win.show_all()
+
+    def command_line(app, command):
+        args = command.get_arguments()[1:]
+        if args == ["--background"]:
+            activate(app, show=False)
+        elif not args:
+            app.activate()
+        else:
+            return 2
+        return 0
 
     app.connect("activate", activate)
+    app.connect("command-line", command_line)
     try:
-        return app.run([])
+        return app.run(sys.argv)
     finally:
         radio.close()
 

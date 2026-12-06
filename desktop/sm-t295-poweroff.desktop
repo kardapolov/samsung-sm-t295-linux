@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Power off
+Name[ru]=Выключить
+Name[zh_CN]=关机
+Exec=/usr/bin/python3 /opt/sm-t295/poweroff-dialog.py
+Icon=system-shutdown-symbolic
+Categories=System;
+Terminal=false

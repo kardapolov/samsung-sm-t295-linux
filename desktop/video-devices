@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+decoder=/sys/class/video4linux/video32
+ion=/sys/class/misc/ion
+if [ ! -r "$decoder/dev" ] || [ ! -r "$ion/dev" ]; then
+    exit 0
+fi
+
+directory=/dev/sm-t295-video
+install -d -o root -g tablet -m 0750 "$directory"
+for pair in "$decoder:decoder" "$ion:ion"; do
+    id=$(cat "${pair%:*}/dev")
+    node=$directory/${pair#*:}
+    if [ ! -e "$node" ]; then
+        mknod -m 0600 "$node" c "${id%:*}" "${id#*:}"
+    fi
+    test ! -L "$node" && test -c "$node"
+    test "$(stat -c '%t:%T' "$node")" = "$(printf '%x:%x' "${id%:*}" "${id#*:}")"
+    chown root:tablet "$node"
+    chmod 0660 "$node"
+done

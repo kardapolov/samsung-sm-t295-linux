@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Samsung Video
+Name[ru]=Видео Samsung
+Name[zh_CN]=三星视频播放器
+Exec=/opt/sm-t295/video-player.py %f
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Player;Video;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;video/mpeg;video/x-msvideo;

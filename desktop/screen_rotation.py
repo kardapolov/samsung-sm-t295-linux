@@ -2,6 +2,7 @@
 
 import array
 import ctypes as C
+import mmap
 import os
 from pathlib import Path
 import subprocess
@@ -56,6 +57,78 @@ class Damage:
         return True
 
 
+class SharedCapture:
+    """Read the Xvnc root image into a memfd using MIT-SHM 1.2."""
+
+    def __init__(self, x11, display):
+        xcb = C.CDLL("libxcb.so.1")
+        shm = C.CDLL("libxcb-shm.so.0")
+        libc = C.CDLL(None)
+        pointer, integer, xid = C.c_void_p, C.c_int, C.c_uint32
+
+        def bind(library, name, result, *args):
+            function = getattr(library, name)
+            function.restype, function.argtypes = result, args
+            return function
+
+        connect = bind(xcb, "xcb_connect", pointer, C.c_char_p, C.POINTER(integer))
+        self.disconnect = bind(xcb, "xcb_disconnect", None, pointer)
+        connection_error = bind(xcb, "xcb_connection_has_error", integer, pointer)
+        generate_id = bind(xcb, "xcb_generate_id", xid, pointer)
+        request_check = bind(xcb, "xcb_request_check", pointer, pointer, xid)
+        attach = bind(shm, "xcb_shm_attach_fd_checked", xid, pointer, xid, integer, C.c_uint8)
+        self.get_image = bind(shm, "xcb_shm_get_image", xid, pointer, xid, C.c_int16, C.c_int16,
+                              C.c_uint16, C.c_uint16, xid, C.c_uint8, xid, xid)
+        self.get_reply = bind(shm, "xcb_shm_get_image_reply", pointer, pointer, xid, C.POINTER(pointer))
+        self.free = bind(libc, "free", None, pointer)
+
+        x11.XDefaultRootWindow.argtypes = [pointer]
+        x11.XDefaultRootWindow.restype = C.c_ulong
+        self.root = x11.XDefaultRootWindow(display)
+        self.connection = connect(None, None)
+        self.memory = None
+        try:
+            if not self.connection or connection_error(self.connection):
+                raise RuntimeError("could not connect to Xvnc for shared capture")
+            self.segment = generate_id(self.connection)
+            fd = os.memfd_create("sm-t295-x11", os.MFD_CLOEXEC)
+            try:
+                size = WIDTH * HEIGHT * 4
+                os.ftruncate(fd, size)
+                self.memory = mmap.mmap(fd, size)
+                error = request_check(self.connection, attach(self.connection, self.segment, os.dup(fd), 0))
+                if error:
+                    self.free(error)
+                    raise RuntimeError("Xvnc rejected shared memory attachment")
+            finally:
+                os.close(fd)
+        except (AttributeError, OSError, RuntimeError):
+            self.close()
+            raise
+
+    def close(self):
+        if self.connection:
+            self.disconnect(self.connection)
+            self.connection = None
+        if self.memory is not None:
+            self.memory.close()
+            self.memory = None
+
+    def image(self, size):
+        width, height = size
+        request = self.get_image(self.connection, self.root, 0, 0, width, height,
+                                 0xffffffff, 2, self.segment, 0)
+        error = C.c_void_p()
+        reply = self.get_reply(self.connection, request, C.byref(error))
+        if error:
+            self.free(error)
+        if not reply:
+            raise RuntimeError("Xvnc shared image capture failed")
+        self.free(reply)
+        # Xvnc stores pixels as BGRX. Pack the channels in panel order after rotation.
+        return Image.frombuffer("RGBA", size, self.memory, "raw", "RGBA", 0, 1)
+
+
 class RotatingScreen:
     def __init__(self, display, x11):
         self.display = display
@@ -69,6 +142,11 @@ class RotatingScreen:
             self.damage = Damage(x11, display)
         except (OSError, RuntimeError):
             self.damage = None
+        try:
+            self.shared = SharedCapture(x11, display)
+            print("X11 capture uses MIT-SHM with a file descriptor", flush=True)
+        except (AttributeError, OSError, RuntimeError):
+            self.shared = None
         self.turn = 0
         self.requested = None
         self.applied = Path(os.environ["XDG_RUNTIME_DIR"]) / "sm-t295-orientation"
@@ -98,7 +176,7 @@ class RotatingScreen:
         self.applied.write_text(f"{turn}\n")
         print(f"Orientation {turn * 90} degrees", flush=True)
 
-    def frame(self):
+    def frame(self, order):
         ptr = self.get_cursor(self.display)
         cursor_position = None
         if ptr:
@@ -107,21 +185,36 @@ class RotatingScreen:
                 if cur.serial != self.cursor_serial:
                     pixels = array.array("I", (v & 0xffffffff for v in cur.pixels[:cur.width * cur.height])).tobytes()
                     self.cursor = Image.frombytes("RGBA", (cur.width, cur.height), pixels, "raw", "BGRA")
+                    self.shared_cursor = Image.frombytes("RGBA", (cur.width, cur.height), pixels, "raw", "RGBA")
+                    self.cursor_visible = self.cursor.getchannel("A").getbbox() is not None
                     self.cursor_serial = cur.serial
-                cursor_position = (cur.x - cur.xhot, cur.y - cur.yhot)
+                if self.cursor_visible:
+                    cursor_position = (cur.x - cur.xhot, cur.y - cur.yhot)
             finally:
                 self.free(ptr)
         state = (self.turn, cursor_position, self.cursor_serial)
         if self.damage and not self.damage.changed() and state == self.previous_state:
             return None
-        image = ImageGrab.grab(xdisplay=os.environ["DISPLAY"])
         expected = (HEIGHT, WIDTH) if self.turn & 1 else (WIDTH, HEIGHT)
+        if self.shared is not None:
+            try:
+                image = self.shared.image(expected)
+            except RuntimeError as error:
+                print(f"{error}. Using standard X11 capture.", flush=True)
+                self.shared.close()
+                self.shared = None
+        if self.shared is None:
+            image = ImageGrab.grab(xdisplay=os.environ["DISPLAY"])
         if image.size != expected:
             self.previous_state = None
             return None
         self.previous_state = state
         if cursor_position is not None:
-            image.paste(self.cursor, cursor_position, self.cursor)
+            cursor = self.shared_cursor if self.shared is not None else self.cursor
+            image.paste(cursor, cursor_position, self.cursor)
         if self.turn:
             image = image.transpose(ROTATE[self.turn])
-        return image.tobytes("raw", "BGRX")
+        if self.shared is not None:
+            image.putalpha(255)
+            return image.tobytes("raw", "BGRA" if order == "RGBA" else "RGBA")
+        return image.convert("RGBA").tobytes("raw", order)

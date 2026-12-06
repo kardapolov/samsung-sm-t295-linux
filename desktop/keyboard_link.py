@@ -197,15 +197,25 @@ async def enable_input(peer, resources):
     return False
 
 
-async def connected_session(dev, address, kind, status):
+async def connected_session(dev, address, kind, status, automatic=False):
     class Delegate(PairingDelegate):
+        async def accept(self):
+            return not automatic
+
         async def display_number(self, number, digits=6):
             status("passkey", f"{number:0{digits}d}")
 
     delegate = Delegate(PairingDelegate.DISPLAY_OUTPUT_ONLY)
     le = kind == "BLE"
     transport = PhysicalTransport.LE if le else PhysicalTransport.BR_EDR
-    conn = await dev.connect(Address(address), transport=transport, timeout=15)
+    if automatic and (not le or not await dev.keystore.get(address)):
+        raise ValueError("No stored BLE pairing")
+    if automatic:
+        # Bound controller cancellation as well as the connection attempt.
+        async with asyncio.timeout(16):
+            conn = await dev.connect(Address(address), transport=transport, timeout=8)
+    else:
+        conn = await dev.connect(Address(address), transport=transport, timeout=15)
     if not hasattr(dev, "peer_delegates"):
         dev.peer_delegates = {}
         default_config = dev.pairing_config_factory
@@ -217,18 +227,22 @@ async def connected_session(dev, address, kind, status):
     conn.on(conn.EVENT_DISCONNECTION, lambda *_: ended.set())
     try:
         with ExitStack() as resources:
-            async with asyncio.timeout(90):
+            async with asyncio.timeout(12 if automatic else 90):
                 status("pairing", "")
                 if le:
                     if await dev.keystore.get(str(conn.peer_address)):
                         await conn.encrypt()
+                    elif automatic:
+                        raise ValueError("No stored pairing for this address")
                     else:
                         await conn.pair()
                 else:
                     await conn.authenticate()
                     await conn.encrypt()
                 profile = le and await enable_input(Peer(conn), resources)
-            status(profile or "connected", "")
+                if automatic and not profile:
+                    raise ValueError("No BLE input service")
+            status(profile or "connected", str(conn.peer_address))
             await ended.wait()
     finally:
         dev.peer_delegates.pop(conn, None)

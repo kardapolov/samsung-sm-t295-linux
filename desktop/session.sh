@@ -23,7 +23,14 @@ wait_x() {
     return 1
 }
 server=
-trap 'if [ -n "$server" ]; then kill "$server" 2>/dev/null || true; fi' EXIT
+auto_rotation=
+bluetooth=
+cleanup() {
+    for pid in "$bluetooth" "$auto_rotation" "$server"; do
+        if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+    done
+}
+trap cleanup EXIT
 export SM_T295_ROTATION=0
 rm -f "$XDG_RUNTIME_DIR/sm-t295-orientation"
 if command -v Xtigervnc >/dev/null && python3 -c 'from PIL import ImageGrab'; then
@@ -47,11 +54,33 @@ xsetroot -solid '#30445a'
 setxkbmap -layout us,ru -option '' -option grp:alt_shift_toggle -option grp:menu_toggle
 xfsettingsd --no-daemon >"$XDG_RUNTIME_DIR/settings.log" 2>&1 &
 xfwm4 --compositor=off >"$XDG_RUNTIME_DIR/wm.log" 2>&1 &
+# The panel builds its menu using the GTK settings available at startup.
+if ! timeout 5 python3 - <<'PY'
+from contextlib import closing
+from time import sleep
+from Xlib import display
+
+with closing(display.Display()) as connection:
+    selection = connection.intern_atom(f"_XSETTINGS_S{connection.get_default_screen()}")
+    settings = connection.intern_atom("_XSETTINGS_SETTINGS")
+    while True:
+        owner = connection.get_selection_owner(selection)
+        if owner and owner.get_full_property(settings, settings) is not None:
+            break
+        sleep(0.1)
+PY
+then
+    printf '%s\n' 'XFCE settings unavailable before panel startup' >&2
+fi
 xfce4-panel >"$XDG_RUNTIME_DIR/panel.log" 2>&1 &
+xfdesktop >"$XDG_RUNTIME_DIR/xfdesktop.log" 2>&1 &
 python3 /opt/k800/first-run.py --first-run >"$XDG_RUNTIME_DIR/setup.log" 2>&1 &
+if [ -x /opt/sm-t295/bluetooth-discovery.py ]; then
+    /opt/sm-t295/bluetooth-discovery.py --background >"$XDG_RUNTIME_DIR/bluetooth.log" 2>&1 &
+    bluetooth=$!
+fi
 if [ "$SM_T295_ROTATION" = 1 ]; then
     /opt/sm-t295/auto-rotate.py >"$XDG_RUNTIME_DIR/auto-rotate.log" 2>&1 &
     auto_rotation=$!
-    trap 'kill "$auto_rotation" "$server" 2>/dev/null || true' EXIT
 fi
 python3 -u /opt/sm-t295/display.py

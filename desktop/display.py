@@ -54,6 +54,7 @@ def main():
     down = sent = False
     last_frame = last_point = None
     deadline = 0.0
+    active_interval = 1 / 35
     fast = time.monotonic() + 2
     print(f"MDSS {width}x{height}, {order}; touch {bounds}", flush=True)
     while True:
@@ -61,22 +62,25 @@ def main():
         if now >= deadline:
             if rotation:
                 rotation.update(down or sent)
-                frame = rotation.frame()
+                frame = rotation.frame(order)
             else:
                 frame = source[start:start + size]
             if frame is not None and frame != last_frame:
-                pixels = bytearray(frame)
-                if order == "RGBA":
-                    pixels[0::4] = frame[2::4]
-                    pixels[2::4] = frame[0::4]
-                pixels[3::4] = alpha
-                target[:] = pixels
+                if rotation:
+                    target[:] = frame
+                else:
+                    pixels = bytearray(frame)
+                    if order == "RGBA":
+                        pixels[0::4] = frame[2::4]
+                        pixels[2::4] = frame[0::4]
+                    pixels[3::4] = alpha
+                    target[:] = pixels
                 fcntl.ioctl(fd, 0x4606, info)  # FBIOPAN_DISPLAY commits the frame on MDSS.
                 if last_frame is None:
                     (runtime / "desktop-visible").touch()
                 last_frame = frame
                 fast = now + .3
-            deadline = now + (.045 if now < fast else .18)
+            deadline = now + (active_interval if now < fast else .18)
         if not select.select([touch], [], [], max(0, deadline - time.monotonic()))[0]:
             continue
         for _, _, kind, code, value in event.iter_unpack(os.read(touch, event.size * 128)):
