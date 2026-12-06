@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Language & Time
+Name[ru]=Язык и время
+Name[zh_CN]=语言和时间
+Exec=/usr/bin/python3 /opt/k800/region.py
+Icon=preferences-desktop-locale
+Categories=Settings;DesktopSettings;
+Terminal=false

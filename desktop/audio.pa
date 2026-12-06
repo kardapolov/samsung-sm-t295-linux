@@ -1,0 +1,9 @@
+.fail
+load-module module-native-protocol-unix
+load-module module-device-restore
+load-module module-stream-restore
+load-module module-alsa-sink device=hw:CARD=sdm439sndcardmt,DEV=0 sink_name=tablet_speaker channels=2 rate=48000 tsched=0 sink_properties=device.description=SM-T295_Speakers
+load-module module-alsa-source device=hw:CARD=sdm439sndcardmt,DEV=0 source_name=tablet_microphone channels=1 rate=48000 tsched=0 source_properties=device.description=SM-T295_Internal_Microphone
+set-default-sink tablet_speaker
+set-default-source tablet_microphone
+load-module module-suspend-on-idle

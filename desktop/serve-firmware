@@ -1,0 +1,19 @@
+#!/bin/sh
+# This vendor kernel hands firmware requests to userspace via sysfs.
+while :; do
+    for request in /sys/class/firmware/*; do
+        [ -w "$request/loading" ] && [ -w "$request/data" ] || continue
+        name=$(sed -n 's/^FIRMWARE=//p' "$request/uevent")
+        case "$name" in ''|/*|*..*) continue ;; esac
+        for dir in /tmp/t295-firmware /tmp/t295-vendor-ro/firmware; do
+            [ -s "$dir/$name" ] || continue
+            if echo 1 >"$request/loading" && cat "$dir/$name" >"$request/data"; then
+                echo 0 >"$request/loading"
+            else
+                echo -1 >"$request/loading" 2>/dev/null || :
+            fi
+            break
+        done
+    done
+    sleep .15
+done

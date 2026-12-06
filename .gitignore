@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.img
+*.ext4
+*.tar
+*.tar.*
+*.zip
+*.exe
+*.deb
+*.ko
+*.pit
+*.pem
+*.key
+*.log
+.venv/
+out/

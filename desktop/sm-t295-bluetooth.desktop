@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Bluetooth devices
+Name[ru]=Устройства Bluetooth
+Name[zh_CN]=蓝牙设备
+Exec=/opt/sm-t295/bluetooth-discovery.py
+Icon=bluetooth
+Categories=Settings;HardwareSettings;
+Terminal=false

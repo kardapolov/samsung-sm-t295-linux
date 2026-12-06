@@ -1,0 +1,3 @@
+bumble==0.0.236
+hid-parser==0.1.0
+python-xlib>=0.33

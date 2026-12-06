@@ -1,0 +1,83 @@
+#!/bin/sh
+set -eu
+umask 022
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+d=/tmp/t295-data/sm-t295-ubuntu
+r=$d/root
+bb=/usr/local/bin/busybox
+mount_factory() {
+    p=/sys/class/block/mmcblk0p$1
+    grep -qx "PARTNAME=$2" "$p/uevent"
+    id=$(cat "$p/dev")
+    dev=/dev/t295-$2
+    target=/tmp/t295-$2-ro
+    test -b "$dev" || mknod -m 400 "$dev" b "${id%:*}" "${id#*:}"
+    mkdir -p "$target"
+    mountpoint -q "$target" || mount -t "$3" -o "$4,nosuid,nodev,noexec" "$dev" "$target"
+}
+mount_factory 64 vendor ext4 ro,noload
+mount_factory 29 apnhlos vfat ro
+mount_factory 48 persist ext4 ro,noload
+# The Pronto command and ACL channels on this model are smd3 and smd2.
+for node in smd3 smd2; do
+    test -r "/sys/class/tty/$node/dev" || continue
+    id=$(cat "/sys/class/tty/$node/dev")
+    test -c "/dev/$node" || mknod -m 660 "/dev/$node" c "${id%:*}" "${id#*:}"
+    chgrp "$(chroot "$r" id -g tablet)" "/dev/$node"
+    chmod 660 "/dev/$node"
+done
+v=/tmp/t295-vendor-ro
+f=/tmp/t295-firmware
+if [ -x "$r/opt/sm-t295/ssc-accelerometer.py" ]; then
+    chroot "$r" /opt/sm-t295/ssc-accelerometer.py </dev/null >"$r/run/sm-t295-ssc.log" 2>&1 &
+fi
+mkdir -p "$f/wlan/prima"
+for item in "$v"/firmware/* /tmp/t295-apnhlos-ro/image/*; do
+    test -f "$item" && ln -sfn "$item" "$f/${item##*/}"
+done
+for item in "$v"/firmware/wlan/prima/*; do
+    test -f "$item" && ln -sfn "$item" "$f/wlan/prima/${item##*/}"
+done
+nv=/tmp/t295-persist-ro/WCNSS_qcom_wlan_nv.bin
+test -s "$nv" && ln -sfn "$nv" "$f/wlan/prima/WCNSS_qcom_wlan_nv.bin"
+if ! test -s /tmp/t295-fw.pid || ! kill -0 "$(cat /tmp/t295-fw.pid)" 2>/dev/null; then
+    "$d/launch/serve-firmware" </dev/null >/tmp/t295-fw.log 2>&1 &
+    echo "$!" > /tmp/t295-fw.pid
+fi
+chroot "$r" sh -ec 'mkdir -p /run/sshd; /usr/sbin/sshd -t; test -s /run/sshd.pid || /usr/sbin/sshd'
+(
+    if ! test -d /sys/class/net/wlan0; then
+        for node in wcnss_ctrl wcnss_wlan; do
+            id=$(cat "/sys/class/wcnss/$node/dev")
+            test -c "/dev/$node" || mknod -m 600 "/dev/$node" c "${id%:*}" "${id#*:}"
+        done
+        (exec 3</dev/wcnss_wlan)
+        "$bb" insmod "$v/lib/modules/pronto_wlan.ko"
+    fi
+    for delay in $(seq 1 50); do test -d /sys/class/net/wlan0 && break; sleep .2; done
+    chroot "$r" sh -ec '
+        umask 077
+        ip link set wlan0 up
+        if ! wpa_cli -i wlan0 ping 2>/dev/null | grep -q PONG; then
+            wpa_supplicant -B -i wlan0 -D nl80211 -c /home/.k800-wifi/wpa_supplicant.conf -f /run/t295-wifi.log
+            wpa_cli -B -i wlan0 -a /opt/k800/wifi-dhcp.sh
+        fi
+        /opt/k800/wifi-dhcp.sh wlan0 initial'
+) >/tmp/t295-wlan.log 2>&1 &
+modules="$v/lib/modules"
+if ! test -e /sys/class/sound/controlC0/dev; then
+# modules.dep uses absolute Android paths. Visit dependencies before each module.
+awk 'function visit(k,   i,n,a){if(seen[k]++)return; n=split(deps[k],a); for(i=1;i<=n;i++)visit(a[i]); if(k ~ /\/audio_[^/]+\.ko$/){sub(/^.*\//,"",k); print k}} NR==FNR {k=$1;sub(/:$/,"",k); $1="";deps[k]=$0;next} /^audio_/ {visit("/vendor/lib/modules/"$1)}' "$modules/modules.dep" "$modules/modules.load" |
+while read -r name; do "$bb" insmod "$modules/$name" || :; done
+if test -w /sys/kernel/boot_adsp/boot; then echo 1 > /sys/kernel/boot_adsp/boot; fi
+fi
+for delay in $(seq 1 100); do test -e /sys/class/sound/controlC0/dev && break; sleep .2; done
+mkdir -p /dev/snd
+for sys in /sys/class/sound/*; do
+    test -f "$sys/dev" || continue
+    id=$(cat "$sys/dev")
+    target=/dev/snd/${sys##*/}
+    test -c "$target" || mknod -m 660 "$target" c "${id%:*}" "${id#*:}"
+    chgrp 29 "$target"
+done
+chroot "$r" runuser -u tablet -- env XDG_RUNTIME_DIR=/run/user/1000 /opt/sm-t295/audio-init

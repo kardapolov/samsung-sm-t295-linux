@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tablet Setup
+Name[ru]=Настройка планшета
+Name[zh_CN]=平板电脑设置
+Exec=/usr/bin/python3 /opt/k800/first-run.py
+Icon=preferences-system
+Categories=Settings;
+Terminal=false

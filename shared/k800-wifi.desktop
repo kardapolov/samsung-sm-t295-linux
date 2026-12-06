@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi
+Exec=/usr/bin/python3 /opt/k800/wifi-panel.py
+Icon=network-wireless
+Categories=Network;Settings;
+Terminal=false

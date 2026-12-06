@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+umask 022
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+base=/tmp/t295-data/sm-t295-ubuntu
+root=$base/root
+test "$(cat "$base/.installation")" = sm-t295-ubuntu-v1
+test -x "$root/usr/bin/xfce4-panel"
+if [ -f "$root/run/t295-session.pid" ] && kill -0 "$(cat "$root/run/t295-session.pid")" 2>/dev/null; then exit 0; fi
+node() {
+    if [ ! -c "$1" ]; then mknod -m "$2" "$1" c "$3" "$4"; fi
+}
+node /dev/null 666 1 3
+node /dev/zero 666 1 5
+node /dev/random 666 1 8
+node /dev/urandom 666 1 9
+node /dev/tty 666 5 0
+mkdir -p /dev/pts /dev/shm
+mountpoint -q /dev/pts || mount -t devpts -o mode=620,gid=5,ptmxmode=666 devpts /dev/pts
+[ -e /dev/ptmx ] || ln -s pts/ptmx /dev/ptmx
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mkdir -p "$root/dev" "$root/run" "$root/sys" "$root/proc" "$root/tmp" "$root/home" "$root/root"
+chmod 1777 "$root/tmp"
+chmod 755 "$root/home" "$root/opt/sm-t295"
+if ! mountpoint -q "$root/dev"; then
+    mount --rbind /dev "$root/dev"
+    mount --make-rslave "$root/dev"
+fi
+for tree in sys proc; do mountpoint -q "$root/$tree" || mount --bind "/$tree" "$root/$tree"; done
+mountpoint -q "$root/run" || mount -t tmpfs -o mode=755 tmpfs "$root/run"
+for e in /sys/class/input/event*; do
+    if [ "$(cat "$e/device/name")" = fts_ts ]; then
+        n=$(cat "$e/dev"); node "$root/run/tablet-touch" 600 "${n%:*}" "${n#*:}"; break
+    fi
+done
+test -c "$root/run/tablet-touch"
+node "$root/run/tablet-fb" 600 29 0
+chroot "$root" /bin/sh -eu <<'PREPARE'
+mkdir -p /run/dbus
+if [ ! -s /etc/machine-id ]; then
+    dbus-uuidgen >/etc/machine-id.new
+    chmod 444 /etc/machine-id.new
+    mv /etc/machine-id.new /etc/machine-id
+fi
+test -S /run/dbus/system_bus_socket || dbus-daemon --system --fork
+id tablet >/dev/null 2>&1 || useradd -u 1000 -m -s /bin/bash tablet
+test "$(id -u tablet)" = 1000
+home=$(getent passwd tablet | cut -d: -f6)
+if [ ! -d "$home/.config" ]; then cp -a /etc/skel/. "$home/"; chown -R tablet:tablet "$home"; fi
+install -d -m 700 -o tablet -g tablet /run/user/1000 /run/user/1000/frames
+install -d -m 1777 /tmp/.X11-unix
+chown tablet:tablet /run/tablet-touch /run/tablet-fb
+PREPARE
+groups=$(chroot "$root" id -G tablet | tr ' ' ',')
+chroot --userspec=tablet:tablet --groups="$groups" "$root" /usr/bin/env HOME=/home/tablet USER=tablet LOGNAME=tablet \
+    XDG_RUNTIME_DIR=/run/user/1000 dbus-run-session -- /bin/sh /opt/sm-t295/session.sh \
+    </dev/null >"$root/run/desktop.log" 2>&1 &
+echo "$!" >"$root/run/t295-session.pid"

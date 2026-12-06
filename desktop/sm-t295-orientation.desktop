@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Screen orientation
+Name[ru]=Ориентация экрана
+Name[zh_CN]=屏幕方向
+Exec=/usr/bin/python3 /opt/sm-t295/orientation-settings.py
+Icon=preferences-desktop-display
+Categories=Settings;HardwareSettings;
+Terminal=false

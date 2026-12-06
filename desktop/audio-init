@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+card=sdm439sndcardmt
+route() {
+    amixer -q -c "$card" cset "name=$1" "$2"
+}
+
+# Internal speaker and handset microphone routes from the SM-T295 MTP mixer.
+route 'MI2S_RX Channels' Two
+route 'RX1 MIX1 INP1' RX1
+route 'RX2 MIX1 INP1' RX2
+route 'RDAC2 MUX' RX2
+route HPHL Switch
+route HPHR Switch
+route 'Ext Left Spk Switch' On
+route 'Ext Right Spk Switch' On
+route 'PRI_MI2S_RX Audio Mixer MultiMedia1' 1
+
+route 'ADC1 Volume' 6
+route 'DEC1 MUX' ADC1
+route 'ADC1_INP1 Switch' 1
+route 'IIR1 INP1 MUX' DEC1
+route 'MultiMedia1 Mixer TERT_MI2S_TX' 1
+
+if pactl list short sinks 2>/dev/null | grep -qw tablet_speaker; then
+    exit 0
+fi
+pulseaudio --start --exit-idle-time=-1 -nF /opt/sm-t295/audio.pa
+pactl list short sinks | grep -qw tablet_speaker
+pactl list short sources | grep -qw tablet_microphone
